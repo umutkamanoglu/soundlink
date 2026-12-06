@@ -1,0 +1,816 @@
+pub mod settings;
+pub mod soundboard;
+
+use crate::audio::decoder::decode_file_to_stereo_f32;
+use crate::audio::devices::{enumerate_devices, DeviceInventory};
+use crate::audio::{AudioEngine, AudioMeters};
+use crate::config::{AppConfig, SoundItem, SoundSource};
+use crate::hotkeys::{HotkeyAction, HotkeyRegistry};
+use crate::ytdlp::downloader::download_audio;
+use crate::ytdlp::metadata::fetch_metadata;
+use crate::ytdlp::streamer::start_live_stream;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, Theme, ThemeMode};
+use gpui_kit::gpui::*;
+use gpui_kit::prelude::FluentBuilder;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Soundboard,
+    Settings,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CategoryFilter {
+    All,
+    Local,
+    Streams,
+    Favorites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    AudioMic,
+    Playback,
+    Hotkeys,
+    YtDlp,
+}
+
+pub enum AppEvent {
+    Status(String),
+    UrlAdded {
+        item: SoundItem,
+        auto_download: bool,
+    },
+    DownloadProgress {
+        sound_id: String,
+        pct: f32,
+        msg: String,
+    },
+    DownloadFinished {
+        sound_id: String,
+        path: PathBuf,
+    },
+    DownloadFailed {
+        sound_id: String,
+        error: String,
+    },
+}
+
+pub struct SoundLinkApp {
+    pub config: AppConfig,
+    pub audio: AudioEngine,
+    pub devices: DeviceInventory,
+    pub hotkeys: HotkeyRegistry,
+    pub active_tab: NavTab,
+    pub category_filter: CategoryFilter,
+    pub settings_tab: SettingsTab,
+    pub url_input: Entity<InputState>,
+    pub search_input: Entity<InputState>,
+    pub monitor_vol_slider: Entity<SliderState>,
+    pub vmic_vol_slider: Entity<SliderState>,
+    pub mic_gain_slider: Entity<SliderState>,
+    pub noise_gate_slider: Entity<SliderState>,
+    pub meters: AudioMeters,
+    pub status_message: Option<String>,
+    pub download_progress: HashMap<String, (f32, String)>,
+    pub decoded_cache: HashMap<PathBuf, Arc<Vec<f32>>>,
+    pub active_streams: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    pub event_tx: mpsc::Sender<AppEvent>,
+    pub event_rx: mpsc::Receiver<AppEvent>,
+}
+
+impl SoundLinkApp {
+    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let audio = AudioEngine::start(config.audio.clone(), config.playback.clone());
+        let devices = enumerate_devices();
+        let mut hotkeys = HotkeyRegistry::new();
+        register_config_hotkeys(&mut hotkeys, &config);
+
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("YouTube / SoundCloud / TikTok linki yapıştırın...")
+        });
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Ses ara..."));
+
+        let monitor_vol_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(config.audio.monitor_volume * 100.0)
+        });
+        let vmic_vol_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(config.audio.virtual_mic_volume * 100.0)
+        });
+        let mic_gain_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(200.0)
+                .step(5.0)
+                .default_value(config.audio.mic_gain * 100.0)
+        });
+        let noise_gate_slider = cx.new(|_| {
+            SliderState::new()
+                .min(-70.0)
+                .max(-10.0)
+                .step(1.0)
+                .default_value(config.audio.noise_gate_db)
+        });
+
+        cx.subscribe(&monitor_vol_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = ev {
+                this.config.audio.monitor_volume = val.start() / 100.0;
+                this.sync_audio_shared(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&vmic_vol_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = ev {
+                this.config.audio.virtual_mic_volume = val.start() / 100.0;
+                this.sync_audio_shared(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&mic_gain_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = ev {
+                this.config.audio.mic_gain = val.start() / 100.0;
+                this.sync_audio_shared(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&noise_gate_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(val) = ev {
+                this.config.audio.noise_gate_db = val.start();
+                this.sync_audio_shared(cx);
+            }
+        })
+        .detach();
+
+        let (event_tx, event_rx) = mpsc::channel();
+
+        // Background ticker for VU meters, hotkeys, and async events
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let ok = this.update(cx, |app, cx| {
+                app.tick(cx);
+            });
+            if ok.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            config,
+            audio,
+            devices,
+            hotkeys,
+            active_tab: NavTab::Soundboard,
+            category_filter: CategoryFilter::All,
+            settings_tab: SettingsTab::AudioMic,
+            url_input,
+            search_input,
+            monitor_vol_slider,
+            vmic_vol_slider,
+            mic_gain_slider,
+            noise_gate_slider,
+            meters: AudioMeters::default(),
+            status_message: None,
+            download_progress: HashMap::new(),
+            decoded_cache: HashMap::new(),
+            active_streams: Vec::new(),
+            event_tx,
+            event_rx,
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.meters = self.audio.meters();
+
+        for action in self.hotkeys.poll_actions() {
+            match action {
+                HotkeyAction::StopAll => self.stop_all_sounds(cx),
+                HotkeyAction::TogglePause => self.audio.toggle_pause(),
+                HotkeyAction::ToggleMicMute => {
+                    self.config.audio.mic_muted = !self.config.audio.mic_muted;
+                    self.sync_audio_shared(cx);
+                }
+                HotkeyAction::TogglePassthrough => {
+                    self.config.audio.mic_passthrough = !self.config.audio.mic_passthrough;
+                    self.sync_audio_shared(cx);
+                }
+                HotkeyAction::PlaySound(id) => self.play_sound_by_id(&id, cx),
+            }
+        }
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::Status(msg) => {
+                    self.status_message = Some(msg);
+                }
+                AppEvent::UrlAdded { item, auto_download } => {
+                    let id = item.id.clone();
+                    self.config.sounds.insert(0, item);
+                    let _ = self.config.save();
+                    if auto_download {
+                        self.download_sound_by_id(&id, cx);
+                    } else {
+                        self.play_sound_by_id(&id, cx);
+                    }
+                }
+                AppEvent::DownloadProgress { sound_id, pct, msg } => {
+                    self.download_progress.insert(sound_id, (pct, msg));
+                }
+                AppEvent::DownloadFinished { sound_id, path } => {
+                    self.download_progress.remove(&sound_id);
+                    if let Some(item) = self.config.sounds.iter_mut().find(|s| s.id == sound_id) {
+                        if let SoundSource::Stream { downloaded_path, .. } = &mut item.source {
+                            *downloaded_path = Some(path);
+                        }
+                        self.status_message = Some(format!("İndirildi: {}", item.title));
+                    }
+                    let _ = self.config.save();
+                }
+                AppEvent::DownloadFailed { sound_id, error } => {
+                    self.download_progress.remove(&sound_id);
+                    self.status_message = Some(format!("İndirme hatası: {error}"));
+                }
+            }
+        }
+
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_mode = if cx.theme().mode.is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        Theme::change(next_mode, Some(window), cx);
+        self.config.ui.dark_mode = next_mode.is_dark();
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn pick_and_add_local_files(&mut self, cx: &mut Context<Self>) {
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter("Ses Dosyaları", &["mp3", "wav", "ogg", "flac", "m4a", "opus"])
+            .pick_files()
+        {
+            for path in files {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Ses")
+                    .to_string();
+                self.config.sounds.insert(0, SoundItem::new_local(title, path));
+            }
+            let _ = self.config.save();
+            cx.notify();
+        }
+    }
+
+    pub fn add_and_play_url(
+        &mut self,
+        auto_download: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = self.url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.status_message = Some("Lütfen geçerli bir link girin.".to_string());
+            return;
+        }
+        self.url_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+
+        self.status_message = Some("Link bilgileri alınıyor...".to_string());
+        let tx = self.event_tx.clone();
+        let cookies = self.config.ytdlp.cookies_from_browser.clone();
+
+        thread::spawn(move || match fetch_metadata(&url, cookies.as_deref()) {
+            Ok(meta) => {
+                let item = SoundItem::new_stream(meta.title, meta.webpage_url, meta.duration_secs);
+                let _ = tx.send(AppEvent::UrlAdded {
+                    item,
+                    auto_download,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(AppEvent::Status(format!("Hata: {err}")));
+            }
+        });
+    }
+
+    pub fn play_sound_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self.config.sounds.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+
+        if !self.config.playback.overlap_sounds {
+            for cancel in &self.active_streams {
+                cancel.store(true, Ordering::Release);
+            }
+            self.active_streams.clear();
+        }
+
+        if let Some(path) = item.local_path().cloned() {
+            let sr = self.config.audio.sample_rate;
+            let samples = if let Some(cached) = self.decoded_cache.get(&path) {
+                Arc::clone(cached)
+            } else {
+                match decode_file_to_stereo_f32(&path, sr) {
+                    Ok(decoded) => {
+                        let arc = Arc::new(decoded.samples);
+                        self.decoded_cache.insert(path, Arc::clone(&arc));
+                        arc
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Ses çözülemedi: {err}"));
+                        return;
+                    }
+                }
+            };
+            self.audio.play_memory(
+                item.id,
+                item.title,
+                samples,
+                item.volume,
+                item.loop_enabled,
+                item.trim_start_secs,
+                item.trim_end_secs,
+            );
+            self.status_message = None;
+        } else if let SoundSource::Stream { url, .. } = item.source {
+            let sr = self.config.audio.sample_rate;
+            let cookies = self.config.ytdlp.cookies_from_browser.as_deref();
+            match start_live_stream(&url, sr, cookies) {
+                Ok(handle) => {
+                    let finished = Arc::clone(&handle.finished);
+                    self.audio.play_live_stream(
+                        item.id,
+                        item.title.clone(),
+                        handle.consumer,
+                        finished,
+                        item.volume,
+                        self.config.ytdlp.prebuffer_ms,
+                    );
+                    self.active_streams.push(handle.cancel);
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("Canlı akış hatası: {err}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn download_sound_by_id(&mut self, id: &str, _cx: &mut Context<Self>) {
+        let Some(item) = self.config.sounds.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        let SoundSource::Stream { url, .. } = item.source else {
+            return;
+        };
+
+        let tx = self.event_tx.clone();
+        let sound_id = item.id.clone();
+        let out_dir = self.config.ytdlp.download_dir.clone();
+        let fmt = self.config.ytdlp.preferred_format;
+        let quality = self.config.ytdlp.audio_quality.clone();
+        let cookies = self.config.ytdlp.cookies_from_browser.clone();
+
+        self.download_progress
+            .insert(sound_id.clone(), (0.0, "Başlatılıyor".to_string()));
+
+        thread::spawn(move || {
+            let res = download_audio(
+                &url,
+                &out_dir,
+                fmt,
+                &quality,
+                cookies.as_deref(),
+                |pct, msg| {
+                    let _ = tx.send(AppEvent::DownloadProgress {
+                        sound_id: sound_id.clone(),
+                        pct,
+                        msg,
+                    });
+                },
+            );
+            match res {
+                Ok(path) => {
+                    let _ = tx.send(AppEvent::DownloadFinished { sound_id, path });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::DownloadFailed {
+                        sound_id,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn stop_all_sounds(&mut self, cx: &mut Context<Self>) {
+        for cancel in &self.active_streams {
+            cancel.store(true, Ordering::Release);
+        }
+        self.active_streams.clear();
+        self.audio.stop_all();
+        cx.notify();
+    }
+
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        self.devices = enumerate_devices();
+        cx.notify();
+    }
+
+    pub fn cycle_monitor_device(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<Option<String>> = std::iter::once(None)
+            .chain(self.devices.outputs.iter().map(|d| Some(d.name.clone())))
+            .collect();
+        let pos = names
+            .iter()
+            .position(|n| n == &self.config.audio.monitor_device)
+            .unwrap_or(0);
+        self.config.audio.monitor_device = names[(pos + 1) % names.len()].clone();
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn cycle_virtual_mic_device(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<Option<String>> = std::iter::once(None)
+            .chain(self.devices.outputs.iter().map(|d| Some(d.name.clone())))
+            .collect();
+        let pos = names
+            .iter()
+            .position(|n| n == &self.config.audio.virtual_mic_device)
+            .unwrap_or(0);
+        self.config.audio.virtual_mic_device = names[(pos + 1) % names.len()].clone();
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn cycle_real_mic_device(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<Option<String>> = std::iter::once(None)
+            .chain(self.devices.inputs.iter().map(|d| Some(d.name.clone())))
+            .collect();
+        let pos = names
+            .iter()
+            .position(|n| n == &self.config.audio.real_mic_device)
+            .unwrap_or(0);
+        self.config.audio.real_mic_device = names[(pos + 1) % names.len()].clone();
+        self.apply_audio_settings(cx);
+    }
+
+    pub fn sync_audio_shared(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut g) = self.audio.shared.audio_settings.lock() {
+            *g = self.config.audio.clone();
+        }
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_audio_settings(&mut self, cx: &mut Context<Self>) {
+        self.audio.update_devices(self.config.audio.clone());
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_playback_settings(&mut self, cx: &mut Context<Self>) {
+        self.audio.update_playback(self.config.playback.clone());
+        let _ = self.config.save();
+        cx.notify();
+    }
+}
+
+fn register_config_hotkeys(reg: &mut HotkeyRegistry, cfg: &AppConfig) {
+    let mut bindings = Vec::new();
+    if let Some(ref k) = cfg.hotkeys.stop_all {
+        bindings.push((k.clone(), HotkeyAction::StopAll));
+    }
+    if let Some(ref k) = cfg.hotkeys.pause_resume {
+        bindings.push((k.clone(), HotkeyAction::TogglePause));
+    }
+    if let Some(ref k) = cfg.hotkeys.toggle_mic_mute {
+        bindings.push((k.clone(), HotkeyAction::ToggleMicMute));
+    }
+    for s in &cfg.sounds {
+        if let Some(ref k) = s.hotkey {
+            bindings.push((k.clone(), HotkeyAction::PlaySound(s.id.clone())));
+        }
+    }
+    reg.clear_and_register(bindings);
+}
+
+impl Render for SoundLinkApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode.is_dark();
+        let bg = cx.theme().background;
+        let sidebar_bg = cx.theme().secondary;
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let muted_fg = cx.theme().muted_foreground;
+        let accent = cx.theme().primary;
+
+        div()
+            .v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                // Top Body (Sidebar + Main)
+                div()
+                    .h_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        // Sidebar
+                        div()
+                            .v_flex()
+                            .w(px(230.))
+                            .h_full()
+                            .bg(sidebar_bg)
+                            .border_r_1()
+                            .border_color(border)
+                            .p_4()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_bold()
+                                            .mb_3()
+                                            .child("SoundLink"),
+                                    )
+                                    .child(
+                                        Button::new("nav-sb")
+                                            .label("Ses Tahtası")
+                                            .when(self.active_tab == NavTab::Soundboard, |b| {
+                                                b.primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = NavTab::Soundboard;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("nav-cfg")
+                                            .label("Ayarlar")
+                                            .when(self.active_tab == NavTab::Settings, |b| {
+                                                b.primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = NavTab::Settings;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("nav-diag")
+                                            .label("Sorun Giderici")
+                                            .when(self.active_tab == NavTab::Diagnostics, |b| {
+                                                b.primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = NavTab::Diagnostics;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(self.active_tab == NavTab::Soundboard, |el| {
+                                        el.child(
+                                            div()
+                                                .v_flex()
+                                                .gap_1()
+                                                .mt_4()
+                                                .pt_4()
+                                                .border_t_1()
+                                                .border_color(border)
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .mb_1()
+                                                        .child("KATEGORİLER"),
+                                                )
+                                                .child(cat_btn(
+                                                    "cat-all",
+                                                    "Tümü",
+                                                    self.category_filter == CategoryFilter::All,
+                                                    CategoryFilter::All,
+                                                    cx,
+                                                ))
+                                                .child(cat_btn(
+                                                    "cat-local",
+                                                    "Yerel / İndirilenler",
+                                                    self.category_filter == CategoryFilter::Local,
+                                                    CategoryFilter::Local,
+                                                    cx,
+                                                ))
+                                                .child(cat_btn(
+                                                    "cat-stream",
+                                                    "Canlı Linkler",
+                                                    self.category_filter == CategoryFilter::Streams,
+                                                    CategoryFilter::Streams,
+                                                    cx,
+                                                ))
+                                                .child(cat_btn(
+                                                    "cat-fav",
+                                                    "Favoriler",
+                                                    self.category_filter
+                                                        == CategoryFilter::Favorites,
+                                                    CategoryFilter::Favorites,
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("theme-toggle")
+                                    .label(if is_dark {
+                                        "☀ Aydınlık Tema"
+                                    } else {
+                                        "🌙 Karanlık Tema"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        // Main View
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .h_full()
+                            .p_5()
+                            .overflow_hidden()
+                            .child(match self.active_tab {
+                                NavTab::Soundboard => soundboard::render_soundboard(self, window, cx)
+                                    .into_any_element(),
+                                NavTab::Settings => settings::render_settings(self, window, cx)
+                                    .into_any_element(),
+                                NavTab::Diagnostics => div()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child("Sorun Giderici Faz 5'te bağlanıyor...")
+                                    .into_any_element(),
+                            }),
+                    ),
+            )
+            .child(
+                // Bottom Mixer & Player Bar
+                div()
+                    .h_flex()
+                    .h(px(74.))
+                    .w_full()
+                    .bg(sidebar_bg)
+                    .border_t_1()
+                    .border_color(border)
+                    .px_5()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .child(
+                        div()
+                            .v_flex()
+                            .w(px(220.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Şu An Çalan"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child(
+                                        self.meters
+                                            .now_playing
+                                            .clone()
+                                            .unwrap_or_else(|| "Hazır".to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .gap_6()
+                            .items_center()
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child("Hoparlör")
+                                            .child(vu_bar(self.meters.monitor_rms, accent)),
+                                    )
+                                    .child(Slider::new(&self.monitor_vol_slider)),
+                            )
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child("Sanal Mikrofon")
+                                            .child(vu_bar(self.meters.virtual_mic_rms, accent)),
+                                    )
+                                    .child(Slider::new(&self.vmic_vol_slider)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("bar-pause")
+                                    .label(if self.meters.is_paused {
+                                        "Devam"
+                                    } else {
+                                        "Duraklat"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.audio.toggle_pause();
+                                    })),
+                            )
+                            .child(
+                                Button::new("bar-mic-mute")
+                                    .label(if self.config.audio.mic_muted {
+                                        "Mikrofon Kapalı"
+                                    } else {
+                                        "Mikrofon Açık"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.audio.mic_muted =
+                                            !this.config.audio.mic_muted;
+                                        this.sync_audio_shared(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn cat_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    target: CategoryFilter,
+    cx: &mut Context<SoundLinkApp>,
+) -> Button {
+    Button::new(id)
+        .label(label)
+        .when(active, |b| b.primary())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.category_filter = target;
+            cx.notify();
+        }))
+}
+
+fn vu_bar(level: f32, color: Hsla) -> impl IntoElement {
+    let pct = (level * 3.0).clamp(0.0, 1.0);
+    div()
+        .w(px(70.))
+        .h(px(6.))
+        .rounded_full()
+        .bg(color.alpha(0.18))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(pct))
+                .bg(color),
+        )
+}
