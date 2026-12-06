@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod ytdlp;
 
 use config::AppConfig;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
