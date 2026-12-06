@@ -13,7 +13,7 @@ use crate::diagnostics::fixer::execute_fix;
 use crate::hotkeys::{format_gpui_keystroke, HotkeyAction, HotkeyRegistry};
 use crate::ytdlp::downloader::download_audio;
 use crate::ytdlp::metadata::fetch_metadata;
-use crate::ytdlp::streamer::start_live_stream;
+use crate::ytdlp::streamer::{start_direct_ffmpeg_stream, start_live_stream};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -65,6 +65,17 @@ pub enum AppEvent {
     UrlAdded {
         item: SoundItem,
         auto_download: bool,
+        direct_audio_url: Option<String>,
+    },
+    StreamReady {
+        sound_id: String,
+        title: String,
+        volume: f32,
+        prebuffer_ms: u32,
+        consumer: ringbuf::HeapCons<f32>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        resolved_direct: Option<(String, String)>,
     },
     DownloadProgress {
         sound_id: String,
@@ -105,6 +116,7 @@ pub struct SoundLinkApp {
     pub status_message: Option<String>,
     pub download_progress: HashMap<String, (f32, String)>,
     pub decoded_cache: HashMap<PathBuf, Arc<Vec<f32>>>,
+    pub stream_url_cache: HashMap<String, (String, Instant)>,
     pub active_streams: Vec<Arc<std::sync::atomic::AtomicBool>>,
     pub diagnostics: Vec<DiagnosticItem>,
     pub capturing_hotkey: Option<HotkeyTarget>,
@@ -329,6 +341,7 @@ impl SoundLinkApp {
             status_message: None,
             download_progress: HashMap::new(),
             decoded_cache: HashMap::new(),
+            stream_url_cache: HashMap::new(),
             active_streams: Vec::new(),
             diagnostics,
             capturing_hotkey: None,
@@ -361,8 +374,18 @@ impl SoundLinkApp {
                 AppEvent::Status(msg) => {
                     self.status_message = Some(msg);
                 }
-                AppEvent::UrlAdded { item, auto_download } => {
+                AppEvent::UrlAdded {
+                    item,
+                    auto_download,
+                    direct_audio_url,
+                } => {
                     let id = item.id.clone();
+                    if let (Some(direct), crate::config::SoundSource::Stream { url, .. }) =
+                        (direct_audio_url, &item.source)
+                    {
+                        self.stream_url_cache
+                            .insert(url.clone(), (direct, Instant::now()));
+                    }
                     self.config.sounds.insert(0, item);
                     let _ = self.config.save();
                     if auto_download {
@@ -370,6 +393,31 @@ impl SoundLinkApp {
                     } else {
                         self.play_sound_by_id(&id, cx);
                     }
+                }
+                AppEvent::StreamReady {
+                    sound_id,
+                    title,
+                    volume,
+                    prebuffer_ms,
+                    consumer,
+                    finished,
+                    cancel,
+                    resolved_direct,
+                } => {
+                    if let Some((page_url, direct_url)) = resolved_direct {
+                        self.stream_url_cache
+                            .insert(page_url, (direct_url, Instant::now()));
+                    }
+                    self.active_streams.push(cancel);
+                    self.audio.play_live_stream(
+                        sound_id,
+                        title,
+                        consumer,
+                        finished,
+                        volume,
+                        prebuffer_ms,
+                    );
+                    self.status_message = None;
                 }
                 AppEvent::DownloadProgress { sound_id, pct, msg } => {
                     self.download_progress.insert(sound_id, (pct, msg));
@@ -453,6 +501,7 @@ impl SoundLinkApp {
                 let _ = tx.send(AppEvent::UrlAdded {
                     item,
                     auto_download,
+                    direct_audio_url: meta.direct_audio_url,
                 });
             }
             Err(err) => {
@@ -502,24 +551,58 @@ impl SoundLinkApp {
             self.status_message = None;
         } else if let SoundSource::Stream { url, .. } = item.source {
             let sr = self.config.audio.sample_rate;
-            let cookies = self.config.ytdlp.cookies_from_browser.as_deref();
-            match start_live_stream(&url, sr, cookies) {
-                Ok(handle) => {
-                    let finished = Arc::clone(&handle.finished);
-                    self.audio.play_live_stream(
-                        item.id,
-                        item.title.clone(),
-                        handle.consumer,
-                        finished,
-                        item.volume,
-                        self.config.ytdlp.prebuffer_ms,
-                    );
-                    self.active_streams.push(handle.cancel);
+            let cookies = self.config.ytdlp.cookies_from_browser.clone();
+            let prebuffer_ms = self.config.ytdlp.prebuffer_ms;
+            let tx = self.event_tx.clone();
+            let cached_direct = self
+                .stream_url_cache
+                .get(&url)
+                .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(900))
+                .map(|(direct, _)| direct.clone());
+
+            self.status_message = Some(if cached_direct.is_some() {
+                format!("Hızlı akış başlatılıyor: {}", item.title)
+            } else {
+                format!("Akış çözümleniyor: {}", item.title)
+            });
+
+            thread::spawn(move || {
+                let mut resolved_direct: Option<(String, String)> = None;
+                let direct_to_use = if let Some(d) = cached_direct {
+                    Some(d)
+                } else if let Ok(meta) = fetch_metadata(&url, cookies.as_deref()) {
+                    if let Some(ref d) = meta.direct_audio_url {
+                        resolved_direct = Some((url.clone(), d.clone()));
+                    }
+                    meta.direct_audio_url
+                } else {
+                    None
+                };
+
+                let stream_res = match direct_to_use {
+                    Some(ref direct) => start_direct_ffmpeg_stream(direct, sr)
+                        .or_else(|_| start_live_stream(&url, sr, cookies.as_deref())),
+                    None => start_live_stream(&url, sr, cookies.as_deref()),
+                };
+
+                match stream_res {
+                    Ok(handle) => {
+                        let _ = tx.send(AppEvent::StreamReady {
+                            sound_id: item.id,
+                            title: item.title,
+                            volume: item.volume,
+                            prebuffer_ms,
+                            consumer: handle.consumer,
+                            finished: handle.finished,
+                            cancel: handle.cancel,
+                            resolved_direct,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::Status(format!("Canlı akış hatası: {err}")));
+                    }
                 }
-                Err(err) => {
-                    self.status_message = Some(format!("Canlı akış hatası: {err}"));
-                }
-            }
+            });
         }
         cx.notify();
     }

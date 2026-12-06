@@ -206,4 +206,37 @@ mod tests {
         let results = run_system_diagnostics(&cfg, &inv, &meters);
         assert_eq!(results.len(), 5);
     }
+
+    #[test]
+    fn diagnostics_detects_unselected_virtual_cable_and_high_underruns() {
+        use crate::audio::devices::AudioDeviceInfo;
+
+        let cfg = AppConfig::default();
+        let inv = DeviceInventory {
+            outputs: vec![AudioDeviceInfo {
+                name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                is_default: false,
+                is_virtual: true,
+                default_sample_rate: 48_000,
+                channels: 2,
+            }],
+            inputs: vec![],
+        };
+        let mut meters = AudioMeters::default();
+        meters.underruns = 42;
+
+        let results = run_system_diagnostics(&cfg, &inv, &meters);
+        let vmic = results.iter().find(|r| r.id == "vmic").unwrap();
+        assert_eq!(vmic.status, DiagnosticStatus::Warning);
+        assert_eq!(
+            vmic.fix_action,
+            Some(DiagnosticFixAction::AutoSelectVirtualCable(
+                "CABLE Input (VB-Audio Virtual Cable)".into()
+            ))
+        );
+
+        let health = results.iter().find(|r| r.id == "stream_health").unwrap();
+        assert_eq!(health.status, DiagnosticStatus::Warning);
+        assert_eq!(health.fix_action, Some(DiagnosticFixAction::RestartAudioEngine));
+    }
 }

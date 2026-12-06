@@ -185,4 +185,44 @@ mod tests {
         let out_frames = out.len() / 2;
         assert!(out_frames >= 47_000 && out_frames <= 50_000);
     }
+
+    #[test]
+    fn decodes_real_mono_wav_and_resamples_to_stereo_48k() {
+        let path = std::env::temp_dir().join("soundlink_test_44k_mono.wav");
+        let sr: u32 = 44_100;
+        let num_samples: u32 = 4_410; // 0.1s
+        let data_bytes: u32 = num_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let s = ((i as f32) * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 10_000.0;
+            wav.extend_from_slice(&(s as i16).to_le_bytes());
+        }
+        std::fs::write(&path, &wav).expect("write wav");
+
+        let decoded = decode_file_to_stereo_f32(&path, 48_000).expect("decode wav");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert!(decoded.samples.len() >= 8_000);
+        assert!(decoded.samples.iter().any(|&s| s.abs() > 0.05));
+    }
+
+    #[test]
+    fn decode_missing_file_returns_error() {
+        let missing = std::env::temp_dir().join("soundlink_nonexistent_audio_12345.wav");
+        assert!(decode_file_to_stereo_f32(&missing, 48_000).is_err());
+    }
 }

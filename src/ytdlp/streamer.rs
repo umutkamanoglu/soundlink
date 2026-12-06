@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -15,6 +15,62 @@ pub struct LiveStreamHandle {
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Fast-path: streams directly from a resolved CDN audio URL using low-latency `ffmpeg`,
+/// avoiding a second `yt-dlp` process startup and extraction.
+pub fn start_direct_ffmpeg_stream(direct_url: &str, sample_rate: u32) -> Result<LiveStreamHandle> {
+    let ffmpeg_bin = resolve_ffmpeg()
+        .context("ffmpeg bulunamadı. 'Sorun Giderici' sekmesinden otomatik indirebilirsiniz.")?;
+
+    let mut ffmpeg_cmd = Command::new(ffmpeg_bin);
+    configure_hidden_command(&mut ffmpeg_cmd);
+    ffmpeg_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "2",
+        "-i",
+        direct_url,
+        "-vn",
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        &sample_rate.to_string(),
+        "-ac",
+        "2",
+        "pipe:1",
+    ]);
+    ffmpeg_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut ffmpeg_child = ffmpeg_cmd
+        .spawn()
+        .context("ffmpeg doğrudan akışı başlatılamadı")?;
+    let ffmpeg_stdout = ffmpeg_child
+        .stdout
+        .take()
+        .context("ffmpeg stdout alınamadı")?;
+
+    spawn_pcm_reader(sample_rate, None, ffmpeg_child, ffmpeg_stdout)
+}
+
+/// Fallback pipe: `yt-dlp -o - | ffmpeg -i pipe:0`.
 pub fn start_live_stream(
     url: &str,
     sample_rate: u32,
@@ -46,8 +102,17 @@ pub fn start_live_stream(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "0",
         "-i",
         "pipe:0",
+        "-vn",
         "-f",
         "f32le",
         "-acodec",
@@ -66,12 +131,20 @@ pub fn start_live_stream(
     let mut ffmpeg_child = ffmpeg_cmd
         .spawn()
         .context("ffmpeg ses çözücüsü başlatılamadı")?;
-    let mut ffmpeg_stdout = ffmpeg_child
+    let ffmpeg_stdout = ffmpeg_child
         .stdout
         .take()
         .context("ffmpeg stdout alınamadı")?;
 
-    // 6-second stereo ring buffer for smooth streaming
+    spawn_pcm_reader(sample_rate, Some(ytdlp_child), ffmpeg_child, ffmpeg_stdout)
+}
+
+fn spawn_pcm_reader(
+    sample_rate: u32,
+    mut ytdlp_child: Option<Child>,
+    mut ffmpeg_child: Child,
+    mut ffmpeg_stdout: impl Read + Send + 'static,
+) -> Result<LiveStreamHandle> {
     let rb = HeapRb::<f32>::new((sample_rate as usize) * 2 * 6);
     let (mut prod, cons) = rb.split();
     let finished = Arc::new(AtomicBool::new(false));
@@ -81,7 +154,7 @@ pub fn start_live_stream(
     let cancel_clone = Arc::clone(&cancel);
 
     thread::Builder::new()
-        .name("soundlink-ytdlp-stream".into())
+        .name("soundlink-pcm-stream".into())
         .spawn(move || {
             let mut byte_buf = [0_u8; 4096];
             let mut leftover: Vec<u8> = Vec::with_capacity(4);
@@ -121,9 +194,11 @@ pub fn start_live_stream(
                 }
             }
 
-            let _ = ytdlp_child.kill();
+            if let Some(mut ytdlp) = ytdlp_child.take() {
+                let _ = ytdlp.kill();
+                let _ = ytdlp.wait();
+            }
             let _ = ffmpeg_child.kill();
-            let _ = ytdlp_child.wait();
             let _ = ffmpeg_child.wait();
             finished_clone.store(true, Ordering::Release);
         })

@@ -119,5 +119,30 @@ mod tests {
         assert!(is_virtual_audio_device_name("CABLE Input (VB-Audio Virtual Cable)"));
         assert!(is_virtual_audio_device_name("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
         assert!(!is_virtual_audio_device_name("Speaker (Realtek(R) Audio)"));
+
+        let inv = DeviceInventory {
+            outputs: vec![
+                AudioDeviceInfo {
+                    name: "Speaker (Realtek)".into(),
+                    is_default: true,
+                    is_virtual: false,
+                    default_sample_rate: 48_000,
+                    channels: 2,
+                },
+                AudioDeviceInfo {
+                    name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                    is_default: false,
+                    is_virtual: true,
+                    default_sample_rate: 48_000,
+                    channels: 2,
+                },
+            ],
+            inputs: vec![],
+        };
+        assert!(inv.has_virtual_cable());
+        assert_eq!(
+            inv.first_virtual_output().map(|d| d.name.as_str()),
+            Some("CABLE Input (VB-Audio Virtual Cable)")
+        );
     }
 }

@@ -198,7 +198,7 @@ impl Default for YtDlpSettings {
             preferred_format: AudioFormat::Opus,
             audio_quality: "0".to_string(),
             cookies_from_browser: None,
-            prebuffer_ms: 350,
+            prebuffer_ms: 120,
         }
     }
 }
@@ -312,5 +312,20 @@ mod tests {
         assert_eq!(cfg, parsed);
         assert_eq!(parsed.sounds.len(), 2);
         assert!(!parsed.sounds[0].is_downloaded());
+        assert_eq!(AudioFormat::Opus.as_str(), "opus");
+        assert_eq!(AudioFormat::Mp3.as_str(), "mp3");
+        assert_eq!(AudioFormat::Wav.as_str(), "wav");
+        assert_eq!(AudioFormat::Flac.as_str(), "flac");
+    }
+
+    #[test]
+    fn sound_item_local_file_existence_check() {
+        let tmp = std::env::temp_dir().join("soundlink_test_dummy.wav");
+        std::fs::write(&tmp, b"RIFF").expect("write temp file");
+        let item = SoundItem::new_local("Dummy", tmp.clone());
+        assert!(item.is_downloaded());
+        assert_eq!(item.local_path(), Some(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!item.is_downloaded());
     }
 }

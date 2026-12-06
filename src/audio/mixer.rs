@@ -277,4 +277,64 @@ mod tests {
         }
         assert!(quiet.iter().all(|&s| s.abs() < 0.001));
     }
+
+    #[test]
+    fn noise_gate_opens_above_threshold_and_soft_clip_clamps() {
+        let mut gate = NoiseGate::new();
+        let mut loud = vec![0.5_f32; 64];
+        for _ in 0..30 {
+            loud.fill(0.5);
+            gate.process(&mut loud, true, -30.0, 1.0);
+        }
+        assert!(loud.iter().all(|&s| s > 0.45));
+        assert!(soft_clip(5.0) <= 1.0 && soft_clip(-5.0) >= -1.0);
+        assert!((compute_rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_ring_track_prebuffers_and_finishes() {
+        use ringbuf::traits::{Producer, Split};
+        let rb = ringbuf::HeapRb::<f32>::new(64);
+        let (mut prod, cons) = rb.split();
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut track = ActiveTrack::new_live(
+            "live-1".into(),
+            "Stream".into(),
+            cons,
+            Arc::clone(&finished),
+            1.0,
+            8,
+            0,
+            0,
+        );
+
+        let _ = prod.push_slice(&[0.25_f32; 4]);
+        let mut out = vec![0.0_f32; 8];
+        // Still waiting for 8-sample prebuffer
+        assert!(track.mix_into(&mut out));
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Push remaining 4 samples and mark finished
+        let _ = prod.push_slice(&[0.25_f32; 4]);
+        finished.store(true, Ordering::Release);
+        assert!(track.mix_into(&mut out));
+        assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+
+        // Now drained and finished -> returns false
+        let mut out2 = vec![0.0_f32; 4];
+        assert!(!track.mix_into(&mut out2));
+    }
+
+    #[test]
+    fn paused_track_outputs_silence_without_advancing() {
+        let data = Arc::new(vec![0.8_f32; 8]);
+        let mut track = ActiveTrack::new_memory("p".into(), "p".into(), data, 1.0, false, 0, None, 0, 0);
+        track.paused = true;
+        let mut out = vec![0.0_f32; 8];
+        assert!(track.mix_into(&mut out));
+        assert!(out.iter().all(|&s| s == 0.0));
+        track.paused = false;
+        assert!(track.mix_into(&mut out));
+        assert!(out.iter().all(|&s| (s - 0.8).abs() < 1e-6));
+    }
 }
