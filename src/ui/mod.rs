@@ -125,9 +125,15 @@ pub struct SoundLinkApp {
 }
 
 impl SoundLinkApp {
-    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let audio = AudioEngine::start(config.audio.clone(), config.playback.clone());
+    pub fn new(mut config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let devices = enumerate_devices();
+        if config.audio.virtual_mic_device.is_none() {
+            if let Some(vmic) = devices.first_virtual_output() {
+                config.audio.virtual_mic_device = Some(vmic.name.clone());
+                let _ = config.save();
+            }
+        }
+        let audio = AudioEngine::start(config.audio.clone(), config.playback.clone());
         let mut hotkeys = HotkeyRegistry::new();
         register_config_hotkeys(&mut hotkeys, &config);
 
@@ -1079,7 +1085,11 @@ impl Render for SoundLinkApp {
                                             .h_flex()
                                             .justify_between()
                                             .text_xs()
-                                            .child("Sanal Mikrofon")
+                                            .child(if self.meters.vmic_connected {
+                                                "Sanal Mikrofon (Bağlı)"
+                                            } else {
+                                                "Sanal Mikrofon (Bağlı Değil)"
+                                            })
                                             .child(vu_bar(self.meters.virtual_mic_rms, accent)),
                                     )
                                     .child(Slider::new(&self.vmic_vol_slider)),

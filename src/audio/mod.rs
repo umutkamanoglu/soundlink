@@ -23,6 +23,9 @@ pub struct AudioMeters {
     pub underruns: u64,
     pub is_paused: bool,
     pub now_playing: Option<String>,
+    pub vmic_connected: bool,
+    pub mic_connected: bool,
+    pub last_error: Option<String>,
 }
 
 pub struct AtomicAudioState {
@@ -32,7 +35,10 @@ pub struct AtomicAudioState {
     pub active_tracks: AtomicU32,
     pub underruns: AtomicU64,
     pub is_paused: AtomicBool,
+    pub vmic_connected: AtomicBool,
+    pub mic_connected: AtomicBool,
     pub now_playing: Mutex<Option<String>>,
+    pub last_error: Mutex<Option<String>>,
     pub audio_settings: Mutex<AudioSettings>,
     pub playback_settings: Mutex<PlaybackSettings>,
 }
@@ -46,7 +52,10 @@ impl AtomicAudioState {
             active_tracks: AtomicU32::new(0),
             underruns: AtomicU64::new(0),
             is_paused: AtomicBool::new(false),
+            vmic_connected: AtomicBool::new(false),
+            mic_connected: AtomicBool::new(false),
             now_playing: Mutex::new(None),
+            last_error: Mutex::new(None),
             audio_settings: Mutex::new(audio),
             playback_settings: Mutex::new(playback),
         }
@@ -61,6 +70,9 @@ impl AtomicAudioState {
             underruns: self.underruns.load(Ordering::Relaxed),
             is_paused: self.is_paused.load(Ordering::Relaxed),
             now_playing: self.now_playing.lock().ok().and_then(|g| g.clone()),
+            vmic_connected: self.vmic_connected.load(Ordering::Relaxed),
+            mic_connected: self.mic_connected.load(Ordering::Relaxed),
+            last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
         }
     }
 }
@@ -296,10 +308,17 @@ fn run_audio_thread(
             audio_cfg = latest.clone();
         }
 
-        let need_mon = mon_prod.vacant_len() >= CHUNK_SAMPLES;
-        let need_vmic = vmic_prod.as_ref().is_some_and(|p| p.vacant_len() >= CHUNK_SAMPLES);
+        let mon_active = _streams._monitor.is_some();
+        let vmic_active = vmic_prod.is_some();
+        let need_mon = mon_active && mon_prod.vacant_len() >= CHUNK_SAMPLES;
+        let need_vmic = vmic_active
+            && vmic_prod
+                .as_ref()
+                .is_some_and(|p| p.vacant_len() >= CHUNK_SAMPLES);
 
-        if need_mon || need_vmic {
+        let should_mix = if mon_active { need_mon } else { need_vmic };
+
+        if should_mix {
             sb_buf.fill(0.0);
             tracks.retain_mut(|t| t.mix_into(&mut sb_buf));
 
@@ -387,18 +406,44 @@ fn rebuild_streams(
     Option<HeapCons<f32>>,
     ActiveStreams,
 ) {
+    if let Ok(mut err) = shared.last_error.lock() {
+        *err = None;
+    }
+
     let mon_rb = HeapRb::<f32>::new(ring_capacity);
     let (mon_prod, mon_cons) = mon_rb.split();
 
     let mon_stream = devices::find_output_device(cfg.monitor_device.as_deref())
-        .and_then(|dev| build_output_stream(&dev, cfg.sample_rate, mon_cons, Arc::clone(shared)).ok());
+        .and_then(|dev| match build_output_stream(&dev, cfg.sample_rate, mon_cons, Arc::clone(shared)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("Monitor çıkışı açılamadı: {e}");
+                if let Ok(mut err) = shared.last_error.lock() {
+                    *err = Some(format!("Hoparlör hatası: {e}"));
+                }
+                None
+            }
+        });
 
     let (vmic_prod, vmic_stream) = if let Some(ref vmic_name) = cfg.virtual_mic_device {
         let rb = HeapRb::<f32>::new(ring_capacity);
         let (prod, cons) = rb.split();
         let stream = devices::find_output_device(Some(vmic_name))
-            .and_then(|dev| build_output_stream(&dev, cfg.sample_rate, cons, Arc::clone(shared)).ok());
-        (Some(prod), stream)
+            .and_then(|dev| match build_output_stream(&dev, cfg.sample_rate, cons, Arc::clone(shared)) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!("Sanal mikrofon çıkışı açılamadı ({vmic_name}): {e}");
+                    if let Ok(mut err) = shared.last_error.lock() {
+                        *err = Some(format!("Sanal mikrofon hatası: {e}"));
+                    }
+                    None
+                }
+            });
+        if stream.is_some() {
+            (Some(prod), stream)
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
     };
@@ -407,11 +452,31 @@ fn rebuild_streams(
         let rb = HeapRb::<f32>::new(ring_capacity);
         let (prod, cons) = rb.split();
         let stream = devices::find_input_device(cfg.real_mic_device.as_deref())
-            .and_then(|dev| build_input_stream(&dev, cfg.sample_rate, prod).ok());
-        (Some(cons), stream)
+            .and_then(|dev| match build_input_stream(&dev, cfg.sample_rate, prod) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::error!("Gerçek mikrofon açılamadı: {e}");
+                    if let Ok(mut err) = shared.last_error.lock() {
+                        *err = Some(format!("Mikrofon hatası: {e}"));
+                    }
+                    None
+                }
+            });
+        if stream.is_some() {
+            (Some(cons), stream)
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
     };
+
+    shared
+        .vmic_connected
+        .store(vmic_stream.is_some(), Ordering::Relaxed);
+    shared
+        .mic_connected
+        .store(mic_stream.is_some(), Ordering::Relaxed);
 
     (
         mon_prod,
@@ -433,12 +498,9 @@ fn build_output_stream(
 ) -> Result<Stream> {
     let default_cfg = device.default_output_config().context("Çıkış yapılandırması alınamadı")?;
     let channels = default_cfg.channels() as usize;
-    let config = StreamConfig {
-        channels: default_cfg.channels(),
-        sample_rate: cpal::SampleRate(target_rate.min(default_cfg.sample_rate().0.max(target_rate))),
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let final_cfg = if device
+    let final_cfg: StreamConfig = if default_cfg.sample_rate().0 == target_rate {
+        default_cfg.clone().into()
+    } else if device
         .supported_output_configs()
         .map(|mut cfgs| {
             cfgs.any(|c| {
@@ -449,7 +511,11 @@ fn build_output_stream(
         })
         .unwrap_or(false)
     {
-        config
+        StreamConfig {
+            channels: default_cfg.channels(),
+            sample_rate: cpal::SampleRate(target_rate),
+            buffer_size: cpal::BufferSize::Default,
+        }
     } else {
         default_cfg.clone().into()
     };

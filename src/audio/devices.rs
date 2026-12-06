@@ -21,7 +21,10 @@ impl DeviceInventory {
     }
 
     pub fn first_virtual_output(&self) -> Option<&AudioDeviceInfo> {
-        self.outputs.iter().find(|d| d.is_virtual)
+        self.outputs
+            .iter()
+            .find(|d| d.name.to_lowercase().contains("cable input"))
+            .or_else(|| self.outputs.iter().find(|d| d.is_virtual))
     }
 }
 
