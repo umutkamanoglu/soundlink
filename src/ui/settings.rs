@@ -1,6 +1,6 @@
-use crate::config::AudioFormat;
 use crate::ui::{SettingsTab, SoundLinkApp};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::select::Select;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
@@ -35,8 +35,8 @@ pub fn render_settings(
                 .child(
                     Button::new("refresh-devices-btn")
                         .label("Cihazları Yenile")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_devices(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh_devices(window, cx);
                         })),
                 ),
         )
@@ -109,119 +109,76 @@ pub fn render_settings(
                 .border_color(border)
                 .gap_4()
                 .child(match app.settings_tab {
-                    SettingsTab::AudioMic => {
-                        let mon_name = app
-                            .config
-                            .audio
-                            .monitor_device
-                            .clone()
-                            .unwrap_or_else(|| "Varsayılan Sistem Çıkışı".to_string());
-                        let vmic_name = app
-                            .config
-                            .audio
-                            .virtual_mic_device
-                            .clone()
-                            .unwrap_or_else(|| "Seçili Değil (VB-CABLE Önerilir)".to_string());
-                        let mic_name = app
-                            .config
-                            .audio
-                            .real_mic_device
-                            .clone()
-                            .unwrap_or_else(|| "Varsayılan Mikrofon".to_string());
-
-                        div()
-                            .v_flex()
-                            .gap_4()
-                            .child(setting_row(
-                                "Hoparlör / Kulaklık (Monitor)",
-                                &mon_name,
-                                Button::new("cycle-mon-dev")
-                                    .label("Değiştir")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cycle_monitor_device(cx);
-                                    })),
-                                muted_fg,
-                            ))
-                            .child(setting_row(
-                                "Sanal Mikrofon Çıkışı (VB-CABLE)",
-                                &vmic_name,
-                                Button::new("cycle-vmic-dev")
-                                    .label("Değiştir")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cycle_virtual_mic_device(cx);
-                                    })),
-                                muted_fg,
-                            ))
-                            .child(setting_row(
-                                "Gerçek Mikrofon Girişi",
-                                &mic_name,
-                                Button::new("cycle-mic-dev")
-                                    .label("Değiştir")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cycle_real_mic_device(cx);
-                                    })),
-                                muted_fg,
-                            ))
-                            .child(setting_row(
-                                "Örneklem Hızı (Sample Rate)",
-                                &format!("{} Hz", app.config.audio.sample_rate),
-                                Button::new("toggle-sr-btn")
-                                    .label("44.1 / 48 kHz")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.audio.sample_rate =
-                                            if this.config.audio.sample_rate == 48_000 {
-                                                44_100
-                                            } else {
-                                                48_000
-                                            };
-                                        this.apply_audio_settings(cx);
-                                    })),
-                                muted_fg,
-                            ))
-                            .child(
-                                Switch::new("sw-mic-pass")
-                                    .checked(app.config.audio.mic_passthrough)
-                                    .label("Mikrofon Passthrough (Sesinizi ses tahtasıyla birleştir)")
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.config.audio.mic_passthrough = *checked;
-                                        this.apply_audio_settings(cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("sw-noise-gate")
-                                    .checked(app.config.audio.noise_gate_enabled)
-                                    .label("Gürültü Kapısı (Noise Gate)")
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.config.audio.noise_gate_enabled = *checked;
-                                        this.apply_audio_settings(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div().text_sm().child(format!(
-                                            "Mikrofon Kazancı (Gain): {:.0}%",
-                                            app.config.audio.mic_gain * 100.0
-                                        )),
-                                    )
-                                    .child(Slider::new(&app.mic_gain_slider)),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div().text_sm().child(format!(
-                                            "Noise Gate Eşiği: {:.0} dB",
-                                            app.config.audio.noise_gate_db
-                                        )),
-                                    )
-                                    .child(Slider::new(&app.noise_gate_slider)),
-                            )
-                            .into_any_element()
-                    }
+                    SettingsTab::AudioMic => div()
+                        .v_flex()
+                        .gap_4()
+                        .child(dropdown_row(
+                            "Hoparlör / Kulaklık (Monitor)",
+                            "Sesleri kendi kulaklığınızdan veya hoparlörünüzden duymak için çıkış seçin.",
+                            Select::new(&app.monitor_select),
+                            muted_fg,
+                        ))
+                        .child(dropdown_row(
+                            "Sanal Mikrofon Çıkışı (VB-CABLE)",
+                            "Discord / Oyun içi sohbete gönderilecek sanal ses kablosunu seçin.",
+                            Select::new(&app.vmic_select),
+                            muted_fg,
+                        ))
+                        .child(dropdown_row(
+                            "Gerçek Mikrofon Girişi",
+                            "Ses tahtasıyla birleştirilecek fiziksel mikrofonunuzu seçin.",
+                            Select::new(&app.mic_select),
+                            muted_fg,
+                        ))
+                        .child(dropdown_row(
+                            "Örneklem Hızı (Sample Rate)",
+                            "Windows ses cihazlarınızla eşleşen hızı seçin (önerilen: 48000 Hz).",
+                            Select::new(&app.sample_rate_select),
+                            muted_fg,
+                        ))
+                        .child(
+                            Switch::new("sw-mic-pass")
+                                .checked(app.config.audio.mic_passthrough)
+                                .label("Mikrofon Passthrough (Sesinizi ses tahtasıyla birleştir)")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.config.audio.mic_passthrough = *checked;
+                                    this.apply_audio_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("sw-noise-gate")
+                                .checked(app.config.audio.noise_gate_enabled)
+                                .label("Gürültü Kapısı (Noise Gate)")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.config.audio.noise_gate_enabled = *checked;
+                                    this.apply_audio_settings(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(
+                                    div().text_sm().child(format!(
+                                        "Mikrofon Kazancı (Gain): {:.0}%",
+                                        app.config.audio.mic_gain * 100.0
+                                    )),
+                                )
+                                .child(Slider::new(&app.mic_gain_slider)),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(
+                                    div().text_sm().child(format!(
+                                        "Noise Gate Eşiği: {:.0} dB",
+                                        app.config.audio.noise_gate_db
+                                    )),
+                                )
+                                .child(Slider::new(&app.noise_gate_slider)),
+                        )
+                        .into_any_element(),
                     SettingsTab::Playback => div()
                         .v_flex()
                         .gap_4()
@@ -302,44 +259,48 @@ pub fn render_settings(
                     SettingsTab::YtDlp => div()
                         .v_flex()
                         .gap_4()
-                        .child(setting_row(
+                        .child(dropdown_row(
                             "Tercih Edilen İndirme Formatı",
-                            app.config.ytdlp.preferred_format.as_str().to_uppercase().as_str(),
-                            Button::new("cycle-fmt-btn")
-                                .label("Format Değiştir")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.ytdlp.preferred_format =
-                                        match this.config.ytdlp.preferred_format {
-                                            AudioFormat::Opus => AudioFormat::Mp3,
-                                            AudioFormat::Mp3 => AudioFormat::Wav,
-                                            AudioFormat::Wav => AudioFormat::Flac,
-                                            AudioFormat::Flac => AudioFormat::Opus,
-                                        };
-                                    let _ = this.config.save();
-                                    cx.notify();
-                                })),
+                            "Linklerden indirilecek ses dosyalarının formatını seçin.",
+                            Select::new(&app.format_select),
                             muted_fg,
                         ))
-                        .child(setting_row(
-                            "İndirme Klasörü",
-                            &app.config.ytdlp.download_dir.to_string_lossy(),
-                            Button::new("open-dl-dir")
-                                .label("Klasörü Aç")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    let _ = std::fs::create_dir_all(&this.config.ytdlp.download_dir);
-                                    let _ = open::that(&this.config.ytdlp.download_dir);
-                                })),
-                            muted_fg,
-                        ))
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .gap_1()
+                                        .child(div().text_sm().font_medium().child("İndirme Klasörü"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(app.config.ytdlp.download_dir.to_string_lossy().to_string()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("open-dl-dir")
+                                        .label("Klasörü Aç")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            let _ = std::fs::create_dir_all(&this.config.ytdlp.download_dir);
+                                            let _ = open::that(&this.config.ytdlp.download_dir);
+                                        })),
+                                ),
+                        )
                         .into_any_element(),
                 }),
         )
 }
 
-fn setting_row(
+fn dropdown_row(
     title: &str,
-    value: &str,
-    action: impl IntoElement,
+    description: &str,
+    control: impl IntoElement,
     muted_fg: Hsla,
 ) -> impl IntoElement {
     div()
@@ -351,8 +312,14 @@ fn setting_row(
             div()
                 .v_flex()
                 .gap_1()
+                .flex_1()
                 .child(div().text_sm().font_medium().child(title.to_string()))
-                .child(div().text_xs().text_color(muted_fg).child(value.to_string())),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(description.to_string()),
+                ),
         )
-        .child(action)
+        .child(div().w(px(320.)).child(control))
 }

@@ -16,8 +16,9 @@ use crate::ytdlp::metadata::fetch_metadata;
 use crate::ytdlp::streamer::start_live_stream;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, StyledExt as _, Theme, ThemeMode};
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
 use std::collections::HashMap;
@@ -86,6 +87,11 @@ pub struct SoundLinkApp {
     pub vmic_vol_slider: Entity<SliderState>,
     pub mic_gain_slider: Entity<SliderState>,
     pub noise_gate_slider: Entity<SliderState>,
+    pub monitor_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub vmic_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub mic_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub sample_rate_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    pub format_select: Entity<SelectState<SearchableVec<SharedString>>>,
     pub meters: AudioMeters,
     pub status_message: Option<String>,
     pub download_progress: HashMap<String, (f32, String)>,
@@ -169,6 +175,110 @@ impl SoundLinkApp {
         })
         .detach();
 
+        let (mon_items, mon_idx) = build_device_items(
+            "Varsayılan Sistem Çıkışı",
+            &devices.outputs,
+            config.audio.monitor_device.as_deref(),
+        );
+        let monitor_select = cx.new(|cx| SelectState::new(mon_items, Some(IndexPath::default().row(mon_idx)), window, cx));
+
+        let (vmic_items, vmic_idx) = build_device_items(
+            "Seçili Değil (VB-CABLE Önerilir)",
+            &devices.outputs,
+            config.audio.virtual_mic_device.as_deref(),
+        );
+        let vmic_select = cx.new(|cx| SelectState::new(vmic_items, Some(IndexPath::default().row(vmic_idx)), window, cx));
+
+        let (mic_items, mic_idx) = build_device_items(
+            "Varsayılan Mikrofon",
+            &devices.inputs,
+            config.audio.real_mic_device.as_deref(),
+        );
+        let mic_select = cx.new(|cx| SelectState::new(mic_items, Some(IndexPath::default().row(mic_idx)), window, cx));
+
+        let sr_items = SearchableVec::new(vec![
+            SharedString::from("44100 Hz"),
+            SharedString::from("48000 Hz"),
+        ]);
+        let sr_idx = if config.audio.sample_rate == 44_100 { 0 } else { 1 };
+        let sample_rate_select = cx.new(|cx| SelectState::new(sr_items, Some(IndexPath::default().row(sr_idx)), window, cx));
+
+        let fmt_items = SearchableVec::new(vec![
+            SharedString::from("OPUS"),
+            SharedString::from("MP3"),
+            SharedString::from("WAV"),
+            SharedString::from("FLAC"),
+        ]);
+        let fmt_idx = match config.ytdlp.preferred_format {
+            crate::config::AudioFormat::Opus => 0,
+            crate::config::AudioFormat::Mp3 => 1,
+            crate::config::AudioFormat::Wav => 2,
+            crate::config::AudioFormat::Flac => 3,
+        };
+        let format_select = cx.new(|cx| SelectState::new(fmt_items, Some(IndexPath::default().row(fmt_idx)), window, cx));
+
+        cx.subscribe(&monitor_select, |this: &mut Self, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                this.config.audio.monitor_device = if val.as_ref() == "Varsayılan Sistem Çıkışı" {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
+                this.apply_audio_settings(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&vmic_select, |this: &mut Self, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                this.config.audio.virtual_mic_device = if val.as_ref() == "Seçili Değil (VB-CABLE Önerilir)" {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
+                this.apply_audio_settings(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&mic_select, |this: &mut Self, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                this.config.audio.real_mic_device = if val.as_ref() == "Varsayılan Mikrofon" {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
+                this.apply_audio_settings(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&sample_rate_select, |this: &mut Self, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                this.config.audio.sample_rate = if val.as_ref().starts_with("44100") {
+                    44_100
+                } else {
+                    48_000
+                };
+                this.apply_audio_settings(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&format_select, |this: &mut Self, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                this.config.ytdlp.preferred_format = match val.as_ref() {
+                    "MP3" => crate::config::AudioFormat::Mp3,
+                    "WAV" => crate::config::AudioFormat::Wav,
+                    "FLAC" => crate::config::AudioFormat::Flac,
+                    _ => crate::config::AudioFormat::Opus,
+                };
+                let _ = this.config.save();
+                cx.notify();
+            }
+        })
+        .detach();
+
         let (event_tx, event_rx) = mpsc::channel();
 
         // Background ticker for VU meters, hotkeys, and async events
@@ -200,6 +310,11 @@ impl SoundLinkApp {
             vmic_vol_slider,
             mic_gain_slider,
             noise_gate_slider,
+            monitor_select,
+            vmic_select,
+            mic_select,
+            sample_rate_select,
+            format_select,
             meters,
             status_message: None,
             download_progress: HashMap::new(),
@@ -454,45 +569,38 @@ impl SoundLinkApp {
         cx.notify();
     }
 
-    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.devices = enumerate_devices();
+        let (mon_items, mon_idx) = build_device_items(
+            "Varsayılan Sistem Çıkışı",
+            &self.devices.outputs,
+            self.config.audio.monitor_device.as_deref(),
+        );
+        self.monitor_select.update(cx, |s, cx| {
+            s.set_items(mon_items, window, cx);
+            s.set_selected_index(Some(IndexPath::default().row(mon_idx)), window, cx);
+        });
+
+        let (vmic_items, vmic_idx) = build_device_items(
+            "Seçili Değil (VB-CABLE Önerilir)",
+            &self.devices.outputs,
+            self.config.audio.virtual_mic_device.as_deref(),
+        );
+        self.vmic_select.update(cx, |s, cx| {
+            s.set_items(vmic_items, window, cx);
+            s.set_selected_index(Some(IndexPath::default().row(vmic_idx)), window, cx);
+        });
+
+        let (mic_items, mic_idx) = build_device_items(
+            "Varsayılan Mikrofon",
+            &self.devices.inputs,
+            self.config.audio.real_mic_device.as_deref(),
+        );
+        self.mic_select.update(cx, |s, cx| {
+            s.set_items(mic_items, window, cx);
+            s.set_selected_index(Some(IndexPath::default().row(mic_idx)), window, cx);
+        });
         cx.notify();
-    }
-
-    pub fn cycle_monitor_device(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<Option<String>> = std::iter::once(None)
-            .chain(self.devices.outputs.iter().map(|d| Some(d.name.clone())))
-            .collect();
-        let pos = names
-            .iter()
-            .position(|n| n == &self.config.audio.monitor_device)
-            .unwrap_or(0);
-        self.config.audio.monitor_device = names[(pos + 1) % names.len()].clone();
-        self.apply_audio_settings(cx);
-    }
-
-    pub fn cycle_virtual_mic_device(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<Option<String>> = std::iter::once(None)
-            .chain(self.devices.outputs.iter().map(|d| Some(d.name.clone())))
-            .collect();
-        let pos = names
-            .iter()
-            .position(|n| n == &self.config.audio.virtual_mic_device)
-            .unwrap_or(0);
-        self.config.audio.virtual_mic_device = names[(pos + 1) % names.len()].clone();
-        self.apply_audio_settings(cx);
-    }
-
-    pub fn cycle_real_mic_device(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<Option<String>> = std::iter::once(None)
-            .chain(self.devices.inputs.iter().map(|d| Some(d.name.clone())))
-            .collect();
-        let pos = names
-            .iter()
-            .position(|n| n == &self.config.audio.real_mic_device)
-            .unwrap_or(0);
-        self.config.audio.real_mic_device = names[(pos + 1) % names.len()].clone();
-        self.apply_audio_settings(cx);
     }
 
     pub fn sync_audio_shared(&mut self, cx: &mut Context<Self>) {
@@ -549,6 +657,21 @@ impl SoundLinkApp {
             }
         }
     }
+}
+
+fn build_device_items(
+    default_label: &str,
+    devices: &[crate::audio::devices::AudioDeviceInfo],
+    current: Option<&str>,
+) -> (SearchableVec<SharedString>, usize) {
+    let mut list = vec![SharedString::from(default_label.to_string())];
+    for dev in devices {
+        list.push(SharedString::from(dev.name.clone()));
+    }
+    let idx = current
+        .and_then(|name| list.iter().position(|item| item.as_ref() == name))
+        .unwrap_or(0);
+    (SearchableVec::new(list), idx)
 }
 
 fn register_config_hotkeys(reg: &mut HotkeyRegistry, cfg: &AppConfig) {
