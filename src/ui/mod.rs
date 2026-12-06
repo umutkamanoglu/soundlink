@@ -10,7 +10,7 @@ use crate::diagnostics::checker::{
     run_system_diagnostics, DiagnosticFixAction, DiagnosticItem,
 };
 use crate::diagnostics::fixer::execute_fix;
-use crate::hotkeys::{HotkeyAction, HotkeyRegistry};
+use crate::hotkeys::{format_gpui_keystroke, HotkeyAction, HotkeyRegistry};
 use crate::ytdlp::downloader::download_audio;
 use crate::ytdlp::metadata::fetch_metadata;
 use crate::ytdlp::streamer::start_live_stream;
@@ -49,6 +49,15 @@ pub enum SettingsTab {
     Playback,
     Hotkeys,
     YtDlp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    StopAll,
+    TogglePause,
+    ToggleMicMute,
+    TogglePassthrough,
+    Sound(String),
 }
 
 pub enum AppEvent {
@@ -98,6 +107,7 @@ pub struct SoundLinkApp {
     pub decoded_cache: HashMap<PathBuf, Arc<Vec<f32>>>,
     pub active_streams: Vec<Arc<std::sync::atomic::AtomicBool>>,
     pub diagnostics: Vec<DiagnosticItem>,
+    pub capturing_hotkey: Option<HotkeyTarget>,
     pub event_tx: mpsc::Sender<AppEvent>,
     pub event_rx: mpsc::Receiver<AppEvent>,
 }
@@ -321,6 +331,7 @@ impl SoundLinkApp {
             decoded_cache: HashMap::new(),
             active_streams: Vec::new(),
             diagnostics,
+            capturing_hotkey: None,
             event_tx,
             event_rx,
         }
@@ -623,6 +634,71 @@ impl SoundLinkApp {
         cx.notify();
     }
 
+    pub fn rebind_hotkeys(&mut self) {
+        register_config_hotkeys(&mut self.hotkeys, &self.config);
+    }
+
+    pub fn start_hotkey_capture(&mut self, target: HotkeyTarget, cx: &mut Context<Self>) {
+        self.capturing_hotkey = Some(target);
+        self.status_message = Some(
+            "Kısayol bekleniyor... İstediğiniz tuşa basın (ör. F1, Ctrl+1, Alt+Q — İptal: Esc)"
+                .to_string(),
+        );
+        cx.notify();
+    }
+
+    pub fn clear_hotkey(&mut self, target: HotkeyTarget, cx: &mut Context<Self>) {
+        match target {
+            HotkeyTarget::StopAll => self.config.hotkeys.stop_all = None,
+            HotkeyTarget::TogglePause => self.config.hotkeys.pause_resume = None,
+            HotkeyTarget::ToggleMicMute => self.config.hotkeys.toggle_mic_mute = None,
+            HotkeyTarget::TogglePassthrough => self.config.hotkeys.toggle_passthrough = None,
+            HotkeyTarget::Sound(id) => {
+                if let Some(s) = self.config.sounds.iter_mut().find(|s| s.id == id) {
+                    s.hotkey = None;
+                }
+            }
+        }
+        self.rebind_hotkeys();
+        let _ = self.config.save();
+        self.status_message = Some("Kısayol temizlendi.".to_string());
+        cx.notify();
+    }
+
+    pub fn handle_capture_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(target) = self.capturing_hotkey.clone() else {
+            return;
+        };
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.capturing_hotkey = None;
+            self.status_message = Some("Kısayol ataması iptal edildi.".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(combo) = format_gpui_keystroke(&ev.keystroke) {
+            match target {
+                HotkeyTarget::StopAll => self.config.hotkeys.stop_all = Some(combo.clone()),
+                HotkeyTarget::TogglePause => self.config.hotkeys.pause_resume = Some(combo.clone()),
+                HotkeyTarget::ToggleMicMute => {
+                    self.config.hotkeys.toggle_mic_mute = Some(combo.clone())
+                }
+                HotkeyTarget::TogglePassthrough => {
+                    self.config.hotkeys.toggle_passthrough = Some(combo.clone())
+                }
+                HotkeyTarget::Sound(id) => {
+                    if let Some(s) = self.config.sounds.iter_mut().find(|s| s.id == id) {
+                        s.hotkey = Some(combo.clone());
+                    }
+                }
+            }
+            self.capturing_hotkey = None;
+            self.rebind_hotkeys();
+            let _ = self.config.save();
+            self.status_message = Some(format!("Kısayol atandı: [{combo}]"));
+            cx.notify();
+        }
+    }
+
     pub fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
         self.devices = enumerate_devices();
         self.meters = self.audio.meters();
@@ -685,6 +761,9 @@ fn register_config_hotkeys(reg: &mut HotkeyRegistry, cfg: &AppConfig) {
     if let Some(ref k) = cfg.hotkeys.toggle_mic_mute {
         bindings.push((k.clone(), HotkeyAction::ToggleMicMute));
     }
+    if let Some(ref k) = cfg.hotkeys.toggle_passthrough {
+        bindings.push((k.clone(), HotkeyAction::TogglePassthrough));
+    }
     for s in &cfg.sounds {
         if let Some(ref k) = s.hotkey {
             bindings.push((k.clone(), HotkeyAction::PlaySound(s.id.clone())));
@@ -708,6 +787,9 @@ impl Render for SoundLinkApp {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.handle_capture_key_down(ev, cx);
+            }))
             .child(
                 // Top Body (Sidebar + Main)
                 div()

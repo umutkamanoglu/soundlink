@@ -121,10 +121,10 @@ pub fn run_system_diagnostics(
             id: "vmic",
             title: "Sanal Mikrofon Sürücüsü (VB-CABLE)",
             status: DiagnosticStatus::Warning,
-            summary: "Sanal ses kablosu bulunamadı. Oyun/Discord'a ses göndermek için VB-CABLE kurun."
+            summary: "Sanal ses kablosu bulunamadı. Tek tıkla VB-CABLE kurulumunu indirebilirsiniz."
                 .to_string(),
             fix_action: Some(DiagnosticFixAction::OpenVbCableDownload),
-            fix_label: Some("VB-CABLE İndir"),
+            fix_label: Some("Tek Tıkla İndir & Kur"),
         });
     }
 

@@ -1,5 +1,5 @@
 use crate::config::{SoundItem, SoundSource};
-use crate::ui::{CategoryFilter, SoundLinkApp};
+use crate::ui::{CategoryFilter, HotkeyTarget, SoundLinkApp};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
@@ -150,6 +150,15 @@ pub fn render_soundboard(
                 })
                 .children(filtered.into_iter().map(|(idx, item)| {
                     let id_str = item.id.clone();
+                    let is_capturing = app.capturing_hotkey == Some(HotkeyTarget::Sound(id_str.clone()));
+                    let has_hotkey = item.hotkey.is_some();
+                    let hk_label = if is_capturing {
+                        "Tuşa basın...".to_string()
+                    } else if let Some(ref hk) = item.hotkey {
+                        format!("⌨ {hk}")
+                    } else {
+                        "⌨ Kısayol Ata".to_string()
+                    };
                     let is_stream_only =
                         matches!(item.source, SoundSource::Stream { .. }) && !item.is_downloaded();
                     let dl_progress = app.download_progress.get(&id_str).cloned();
@@ -232,6 +241,35 @@ pub fn render_soundboard(
                                 .h_flex()
                                 .gap_2()
                                 .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!("hk-{id_str}")))
+                                        .label(hk_label)
+                                        .when(is_capturing, |b| b.primary())
+                                        .on_click(cx.listener({
+                                            let id = id_str.clone();
+                                            move |this, _, _, cx| {
+                                                this.start_hotkey_capture(
+                                                    HotkeyTarget::Sound(id.clone()),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                                .when(has_hotkey, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("hk-clr-{id_str}")))
+                                            .label("×")
+                                            .on_click(cx.listener({
+                                                let id = id_str.clone();
+                                                move |this, _, _, cx| {
+                                                    this.clear_hotkey(
+                                                        HotkeyTarget::Sound(id.clone()),
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                })
                                 .when(is_stream_only, |el| {
                                     el.child(
                                         Button::new(SharedString::from(format!("dl-{id_str}")))

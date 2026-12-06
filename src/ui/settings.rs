@@ -1,4 +1,4 @@
-use crate::ui::{SettingsTab, SoundLinkApp};
+use crate::ui::{HotkeyTarget, SettingsTab, SoundLinkApp};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::slider::Slider;
@@ -210,52 +210,100 @@ pub fn render_settings(
                                 })),
                         )
                         .into_any_element(),
-                    SettingsTab::Hotkeys => div()
-                        .v_flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(format!(
-                                    "Tümünü Durdur: {}",
-                                    app.config
-                                        .hotkeys
-                                        .stop_all
-                                        .as_deref()
-                                        .unwrap_or("Atanmadı")
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(format!(
-                                    "Duraklat / Devam Et: {}",
-                                    app.config
-                                        .hotkeys
-                                        .pause_resume
-                                        .as_deref()
-                                        .unwrap_or("Atanmadı")
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(format!(
-                                    "Mikrofon Sustur: {}",
-                                    app.config
-                                        .hotkeys
-                                        .toggle_mic_mute
-                                        .as_deref()
-                                        .unwrap_or("Atanmadı")
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child("Global kısayollar oyun ve diğer uygulamaların içindeyken de aktif çalışır."),
-                        )
-                        .into_any_element(),
+                    SettingsTab::Hotkeys => {
+                        let global_rows = vec![
+                            (
+                                "stop-all",
+                                "Tüm Sesleri Durdur",
+                                "Çalan tüm sesleri ve canlı akışları anında keser.",
+                                app.config.hotkeys.stop_all.clone(),
+                                HotkeyTarget::StopAll,
+                            ),
+                            (
+                                "pause-resume",
+                                "Duraklat / Devam Et",
+                                "Aktif sesleri duraklatır veya devam ettirir.",
+                                app.config.hotkeys.pause_resume.clone(),
+                                HotkeyTarget::TogglePause,
+                            ),
+                            (
+                                "mic-mute",
+                                "Mikrofonu Sustur / Aç",
+                                "Gerçek mikrofon passthrough sesini açar veya kapatır.",
+                                app.config.hotkeys.toggle_mic_mute.clone(),
+                                HotkeyTarget::ToggleMicMute,
+                            ),
+                            (
+                                "mic-pass",
+                                "Mikrofon Passthrough Aç / Kapat",
+                                "Mikrofon birleştirme özelliğini açar veya kapatır.",
+                                app.config.hotkeys.toggle_passthrough.clone(),
+                                HotkeyTarget::TogglePassthrough,
+                            ),
+                        ];
+
+                        let mut global_elems = Vec::new();
+                        for (key_id, title, desc, current, target) in global_rows {
+                            let is_cap = app.capturing_hotkey == Some(target.clone());
+                            global_elems.push(hotkey_row(
+                                key_id,
+                                title,
+                                desc,
+                                current,
+                                is_cap,
+                                target,
+                                muted_fg,
+                                cx,
+                            ));
+                        }
+
+                        let mut sound_elems = Vec::new();
+                        let sounds_snapshot = app.config.sounds.clone();
+                        for s in sounds_snapshot {
+                            let target = HotkeyTarget::Sound(s.id.clone());
+                            let is_cap = app.capturing_hotkey == Some(target.clone());
+                            sound_elems.push(hotkey_row(
+                                &s.id,
+                                &s.title,
+                                "Bu sesi tek tuşla çalmak için kısayol atayın.",
+                                s.hotkey,
+                                is_cap,
+                                target,
+                                muted_fg,
+                                cx,
+                            ));
+                        }
+
+                        div()
+                            .v_flex()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Genel Uygulama Kısayolları"),
+                            )
+                            .children(global_elems)
+                            .when(!sound_elems.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(border)
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Kayıtlı Ses Kısayolları"),
+                                )
+                                .children(sound_elems)
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Not: Kısayollar oyun veya Discord içindeyken de global olarak çalışır. Atamak için 'Kısayol Ata'ya basıp istediğiniz tuşa basın."),
+                            )
+                            .into_any_element()
+                    }
                     SettingsTab::YtDlp => div()
                         .v_flex()
                         .gap_4()
@@ -295,6 +343,72 @@ pub fn render_settings(
                         .into_any_element(),
                 }),
         )
+}
+
+fn hotkey_row(
+    id_suffix: &str,
+    title: &str,
+    description: &str,
+    current: Option<String>,
+    is_capturing: bool,
+    target: HotkeyTarget,
+    muted_fg: Hsla,
+    cx: &mut Context<SoundLinkApp>,
+) -> AnyElement {
+    let has_value = current.is_some();
+    let btn_label = if is_capturing {
+        "Tuşa basın...".to_string()
+    } else if let Some(ref hk) = current {
+        format!("⌨ {hk}")
+    } else {
+        "⌨ Kısayol Ata".to_string()
+    };
+
+    let t_assign = target.clone();
+    let t_clear = target;
+
+    div()
+        .h_flex()
+        .justify_between()
+        .items_center()
+        .gap_4()
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .flex_1()
+                .child(div().text_sm().font_medium().child(title.to_string()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(description.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!("set-hk-{id_suffix}")))
+                        .label(btn_label)
+                        .when(is_capturing, |b| b.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_hotkey_capture(t_assign.clone(), cx);
+                        })),
+                )
+                .when(has_value, |el| {
+                    el.child(
+                        Button::new(SharedString::from(format!("clr-hk-{id_suffix}")))
+                            .label("Temizle")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_hotkey(t_clear.clone(), cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
 }
 
 fn dropdown_row(

@@ -1,5 +1,6 @@
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use gpui_kit::gpui::Keystroke;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -15,6 +16,7 @@ pub enum HotkeyAction {
 pub struct HotkeyRegistry {
     manager: Option<GlobalHotKeyManager>,
     id_to_action: HashMap<u32, HotkeyAction>,
+    registered_hotkeys: Vec<HotKey>,
 }
 
 impl HotkeyRegistry {
@@ -23,6 +25,7 @@ impl HotkeyRegistry {
         Self {
             manager,
             id_to_action: HashMap::new(),
+            registered_hotkeys: Vec::new(),
         }
     }
 
@@ -32,10 +35,16 @@ impl HotkeyRegistry {
             return;
         };
 
+        if !self.registered_hotkeys.is_empty() {
+            let _ = manager.unregister_all(&self.registered_hotkeys);
+            self.registered_hotkeys.clear();
+        }
+
         for (combo, action) in bindings {
             if let Some(hk) = parse_hotkey(&combo) {
                 if manager.register(hk).is_ok() {
                     self.id_to_action.insert(hk.id(), action);
+                    self.registered_hotkeys.push(hk);
                 }
             }
         }
@@ -52,6 +61,51 @@ impl HotkeyRegistry {
         }
         actions
     }
+}
+
+pub fn format_gpui_keystroke(ks: &Keystroke) -> Option<String> {
+    let raw_key = ks.key.trim();
+    if raw_key.is_empty() {
+        return None;
+    }
+    let lower = raw_key.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "control" | "shift" | "alt" | "platform" | "meta" | "super"
+    ) {
+        return None;
+    }
+
+    let key_label = if lower.starts_with('f') && lower[1..].parse::<u8>().is_ok() {
+        lower.to_uppercase()
+    } else if lower == "space" {
+        "Space".to_string()
+    } else if lower.len() == 1 {
+        lower.to_uppercase()
+    } else {
+        let mut chars = lower.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => return None,
+        }
+    };
+
+    if parse_code(&key_label.to_uppercase()).is_none() {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    if ks.modifiers.control {
+        parts.push("Ctrl".to_string());
+    }
+    if ks.modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    if ks.modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    parts.push(key_label);
+    Some(parts.join("+"))
 }
 
 pub fn parse_hotkey(combo: &str) -> Option<HotKey> {
@@ -129,5 +183,13 @@ mod tests {
         assert!(parse_hotkey("F9").is_some());
         assert!(parse_hotkey("Alt+1").is_some());
         assert!(parse_hotkey("").is_none());
+    }
+
+    #[test]
+    fn formats_gpui_keystroke_to_hotkey_string() {
+        let mut ks = Keystroke::parse("ctrl-shift-f1").expect("valid keystroke");
+        assert_eq!(format_gpui_keystroke(&ks), Some("Ctrl+Shift+F1".to_string()));
+        ks = Keystroke::parse("alt-1").expect("valid keystroke");
+        assert_eq!(format_gpui_keystroke(&ks), Some("Alt+1".to_string()));
     }
 }
