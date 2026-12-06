@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod settings;
 pub mod soundboard;
 
@@ -5,6 +6,10 @@ use crate::audio::decoder::decode_file_to_stereo_f32;
 use crate::audio::devices::{enumerate_devices, DeviceInventory};
 use crate::audio::{AudioEngine, AudioMeters};
 use crate::config::{AppConfig, SoundItem, SoundSource};
+use crate::diagnostics::checker::{
+    run_system_diagnostics, DiagnosticFixAction, DiagnosticItem,
+};
+use crate::diagnostics::fixer::execute_fix;
 use crate::hotkeys::{HotkeyAction, HotkeyRegistry};
 use crate::ytdlp::downloader::download_audio;
 use crate::ytdlp::metadata::fetch_metadata;
@@ -64,6 +69,7 @@ pub enum AppEvent {
         sound_id: String,
         error: String,
     },
+    DiagnosticFixDone(String),
 }
 
 pub struct SoundLinkApp {
@@ -85,6 +91,7 @@ pub struct SoundLinkApp {
     pub download_progress: HashMap<String, (f32, String)>,
     pub decoded_cache: HashMap<PathBuf, Arc<Vec<f32>>>,
     pub active_streams: Vec<Arc<std::sync::atomic::AtomicBool>>,
+    pub diagnostics: Vec<DiagnosticItem>,
     pub event_tx: mpsc::Sender<AppEvent>,
     pub event_rx: mpsc::Receiver<AppEvent>,
 }
@@ -176,6 +183,9 @@ impl SoundLinkApp {
         })
         .detach();
 
+        let meters = audio.meters();
+        let diagnostics = run_system_diagnostics(&config, &devices, &meters);
+
         Self {
             config,
             audio,
@@ -190,11 +200,12 @@ impl SoundLinkApp {
             vmic_vol_slider,
             mic_gain_slider,
             noise_gate_slider,
-            meters: AudioMeters::default(),
+            meters,
             status_message: None,
             download_progress: HashMap::new(),
             decoded_cache: HashMap::new(),
             active_streams: Vec::new(),
+            diagnostics,
             event_tx,
             event_rx,
         }
@@ -250,6 +261,10 @@ impl SoundLinkApp {
                 AppEvent::DownloadFailed { sound_id, error } => {
                     self.download_progress.remove(&sound_id);
                     self.status_message = Some(format!("İndirme hatası: {error}"));
+                }
+                AppEvent::DiagnosticFixDone(msg) => {
+                    self.status_message = Some(msg);
+                    self.refresh_diagnostics(cx);
                 }
             }
         }
@@ -499,6 +514,41 @@ impl SoundLinkApp {
         let _ = self.config.save();
         cx.notify();
     }
+
+    pub fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.devices = enumerate_devices();
+        self.meters = self.audio.meters();
+        self.diagnostics = run_system_diagnostics(&self.config, &self.devices, &self.meters);
+        cx.notify();
+    }
+
+    pub fn run_diagnostic_fix(&mut self, action: DiagnosticFixAction, cx: &mut Context<Self>) {
+        match action {
+            DiagnosticFixAction::AutoSelectVirtualCable(name) => {
+                self.config.audio.virtual_mic_device = Some(name.clone());
+                self.apply_audio_settings(cx);
+                self.status_message = Some(format!("Sanal mikrofon seçildi: {name}"));
+                self.refresh_diagnostics(cx);
+            }
+            DiagnosticFixAction::RestartAudioEngine => {
+                self.audio.update_devices(self.config.audio.clone());
+                self.status_message = Some("Ses motoru yeniden başlatıldı.".to_string());
+                self.refresh_diagnostics(cx);
+            }
+            other => {
+                self.status_message = Some("Düzeltme uygulanıyor, lütfen bekleyin...".to_string());
+                let cfg = self.config.clone();
+                let tx = self.event_tx.clone();
+                thread::spawn(move || {
+                    let msg = match execute_fix(&other, &cfg) {
+                        Ok(ok) => ok,
+                        Err(err) => format!("Düzeltme hatası: {err}"),
+                    };
+                    let _ = tx.send(AppEvent::DiagnosticFixDone(msg));
+                });
+            }
+        }
+    }
 }
 
 fn register_config_hotkeys(reg: &mut HotkeyRegistry, cfg: &AppConfig) {
@@ -669,10 +719,7 @@ impl Render for SoundLinkApp {
                                     .into_any_element(),
                                 NavTab::Settings => settings::render_settings(self, window, cx)
                                     .into_any_element(),
-                                NavTab::Diagnostics => div()
-                                    .text_sm()
-                                    .text_color(muted_fg)
-                                    .child("Sorun Giderici Faz 5'te bağlanıyor...")
+                                NavTab::Diagnostics => diagnostics::render_diagnostics(self, window, cx)
                                     .into_any_element(),
                             }),
                     ),

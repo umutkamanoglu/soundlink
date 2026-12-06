@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod diagnostics;
 mod hotkeys;
 mod ui;
 mod ytdlp;
