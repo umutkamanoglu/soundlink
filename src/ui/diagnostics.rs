@@ -135,6 +135,40 @@ pub fn render_diagnostics(
                         })
                 })),
         )
+        .child(
+            div()
+                .v_flex()
+                .p_4()
+                .rounded_lg()
+                .bg(card_bg)
+                .border_1()
+                .border_color(border)
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child("Discord / Oyunlara Nasıl Bağlanır? (3 Adım)"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("1. Yukarıdan VB-CABLE sürücüsünü tek tıkla kurup 'Sistemi Yeniden Tara'ya basın."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("2. Discord / Oyun ses ayarlarından Giriş Cihazı (Mikrofon) olarak 'CABLE Output (VB-Audio Virtual Cable)' seçin."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("3. Gerçek mikrofonunuzu kaybetmezsiniz: SoundLink, Mikrofon Passthrough ile kendi sesinizi ve ses tahtasını birleştirip karşı tarafa iletir."),
+                ),
+        )
 }
 
 #[allow(dead_code)]
